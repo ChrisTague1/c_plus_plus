@@ -25,6 +25,11 @@
     - make sure to do it with load factor
     - write your own hash function for fun
 - open addressing map and set
+- ring buffer
+- finish (restart?) the json parser
+- zstandard compression manually
+- boost/beast
+- pcap/pcapng parser
 
 # Reference Docs
 
