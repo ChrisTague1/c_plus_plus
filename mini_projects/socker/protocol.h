@@ -1,9 +1,12 @@
 #pragma once
 
-constexpr int MAX_NAME_LEN = 32;
+namespace socker {
+    
+constexpr size_t MAX_NAME_LEN = 32;
 
 enum class MessageType : uint8_t {
     JoinServer,
+    LeaveServer,
 };
 
 #pragma pack(push, 1)
@@ -15,4 +18,7 @@ struct Message {
         } join_server;
     };
 };
+
+}
+
 #pragma pack(pop)

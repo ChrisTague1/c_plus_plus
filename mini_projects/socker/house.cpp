@@ -28,6 +28,8 @@ using SockAddrMap = std::unordered_map<
     SockAddrMapper
 >;
 
+using namespace socker;
+
 int main(void) {
     int fd = socket(AF_INET, SOCK_DGRAM, 0);
 
@@ -68,6 +70,27 @@ int main(void) {
         std::cout << sender_ip << ":" << ntohs(sender.sin_port) << " sent: " << n << " bytes\n";
 
         switch (message.message_type) {
+            case MessageType::LeaveServer: {
+                auto it = player_map.find(sender);
+                if (it != player_map.end()) {
+                    std::string name = std::move(it->second);
+                    player_map.erase(it);
+
+                    for (const auto& [addr, _] : player_map) {
+                        std::string goodbye = std::format("{} left the server", name);
+                        sendto(
+                            fd,
+                            goodbye.data(),
+                            goodbye.size(),
+                            0,
+                            reinterpret_cast<const sockaddr*>(&addr),
+                            sizeof(addr)
+                        );
+                    }
+                }
+
+                break;
+            }
             case MessageType::JoinServer: {
                 std::string_view name = message.join_server.name;
 
@@ -76,22 +99,32 @@ int main(void) {
                 std::string reply;
 
                 if (inserted) {
-                    std::cout << name << " joined the server\n";
-                    reply = std::format("Welcome, {}", name);
+                    std::string reply = std::format("Welcome, {}", name);
+                    
+                    sendto(
+                        fd,
+                        reply.data(),
+                        reply.size(),
+                        0,
+                        reinterpret_cast<sockaddr*>(&sender),
+                        sizeof(sender)
+                    );
 
-                } else {
-                    std::cout << name << " already joined the server, ignoring\n";
-                    reply = std::format("{}, you are pushing your luck!", name);
+                    std::string intro = std::format("{} joined the server", name);
+
+                    for (const auto& [addr, _] : player_map) {
+                        if (SockAddrMapper{}(sender, addr)) continue;
+
+                        sendto(
+                            fd,
+                            intro.data(),
+                            intro.size(),
+                            0,
+                            reinterpret_cast<const sockaddr*>(&addr),
+                            sizeof(addr)
+                        );
+                    }
                 }
-
-                sendto(
-                    fd,
-                    reply.data(),
-                    reply.length(),
-                    0,
-                    reinterpret_cast<sockaddr*>(&sender),
-                    sizeof(sender)
-                );
 
                 break;
             }

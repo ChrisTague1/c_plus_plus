@@ -1,3 +1,4 @@
 player
 house
 *.o
+*.d
