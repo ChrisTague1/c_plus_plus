@@ -36,7 +36,7 @@ int main(void) {
     sockaddr_in addr {
         .sin_family = AF_INET,
         .sin_port = htons(5000),
-        .sin_addr.s_addr = INADDR_ANY,
+        .sin_addr = {.s_addr = INADDR_ANY},
     };
 
     bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr));

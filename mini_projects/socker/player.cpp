@@ -59,8 +59,8 @@ ConnectionDetails login(std::string_view name) {
 
     sockaddr_in addr {
         .sin_family = AF_INET,
-        .sin_addr.s_addr = INADDR_ANY,
         .sin_port = htons(0),
+        .sin_addr = {.s_addr = INADDR_ANY},
     };
 
     bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr));
@@ -93,8 +93,8 @@ ConnectionDetails login(std::string_view name) {
     );
 
     return ConnectionDetails {
-        .fd = fd,
-        .dest = dest
+        .dest = dest,
+        .fd = fd
     };
 }
 
