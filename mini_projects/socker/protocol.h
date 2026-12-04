@@ -7,6 +7,7 @@ constexpr size_t MAX_NAME_LEN = 32;
 enum class MessageType : uint8_t {
     JoinServer,
     LeaveServer,
+    CreateRoom,
 };
 
 #pragma pack(push, 1)
