@@ -3,13 +3,16 @@
 #include <string>
 #include <algorithm>
 #include <thread>
-#include <queue>
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <unistd.h>
 #include <poll.h>
 #include <atomic>
+#include <deque>
+#include <mutex>
+#include <condition_variable>
+#include <format>
 
 #include "protocol.h"
 
@@ -98,13 +101,52 @@ ConnectionDetails login(std::string_view name) {
     };
 }
 
+class DisplayMessages {
+public:
+    DisplayMessages(): reader(read) {}
+
+    void write_message(std::string& message) {
+        {
+            std::lock_guard lock(mtx);
+
+            display_messages.push_back(std::move(message));
+        }
+
+        cv.notify_one();
+    }
+private:
+    void read() {
+        while (true) {
+            std::string message;
+
+            {
+                std::unique_lock lock(mtx);
+
+                cv.wait(lock, [this] {
+                    return !display_messages.empty();
+                });
+
+                message = std::move(display_messages.front());
+                display_messages.pop_front();
+            }
+
+            std::cout << message << '\n';
+        }
+    }
+
+    std::deque<std::string> display_messages;
+    std::jthread reader;
+    std::mutex mtx;
+    std::condition_variable cv;
+};
+
 int main(int argc, char* argv[]) {
     if (argc < 2) {
         std::cerr << "You gotta give me a name man :(\n";
         return -1;
     }
 
-    // std::queue<std::string> user_input_queue;
+    DisplayMessages display_messages;
 
     const ConnectionDetails connection = login(std::string_view(argv[1]));
 
@@ -138,6 +180,7 @@ int main(int argc, char* argv[]) {
             char buffer[256];
             ssize_t n = recv(connection.fd, &buffer, sizeof(buffer), 0);
 
+            display_messages.write_message(std::format("{} bytes from server: {}"));
             std::cout << n << " bytes from server: ";
             std::cout.write(buffer, n);
             std::cout << "\n";
