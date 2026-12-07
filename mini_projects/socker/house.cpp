@@ -44,15 +44,15 @@ int main(void) {
     SockAddrMap player_map;
 
     while (true) {
-        Message message;
+        std::array<std::byte, 1024> buffer;
 
         sockaddr_in sender;
         socklen_t sender_len = sizeof(sender);
 
         ssize_t n = recvfrom(
             fd,
-            &message,
-            sizeof(message),
+            &buffer,
+            sizeof(buffer),
             0,
             reinterpret_cast<sockaddr*>(&sender),
             &sender_len
@@ -69,7 +69,9 @@ int main(void) {
 
         std::cout << sender_ip << ":" << ntohs(sender.sin_port) << " sent: " << n << " bytes\n";
 
-        switch (message.message_type) {
+        auto message_type = static_cast<MessageType>(buffer[0]);
+
+        switch (message_type) {
             case MessageType::LeaveServer: {
                 auto it = player_map.find(sender);
                 if (it != player_map.end()) {
@@ -92,7 +94,9 @@ int main(void) {
                 break;
             }
             case MessageType::JoinServer: {
-                std::string_view name = message.join_server.name;
+                auto name = read_join_server(buffer, n);
+
+                std::cout << std::format("'{}' has size {}\n", name, name.size());
 
                 auto [it, inserted] = player_map.try_emplace(sender, name);
 
