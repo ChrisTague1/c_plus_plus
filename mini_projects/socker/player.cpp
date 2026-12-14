@@ -1,42 +1,37 @@
-#include <iostream>
-#include <string_view>
-#include <string>
 #include <algorithm>
-#include <thread>
-#include <sys/socket.h>
-#include <netinet/in.h>
 #include <arpa/inet.h>
-#include <unistd.h>
-#include <poll.h>
-#include <deque>
-#include <mutex>
 #include <condition_variable>
+#include <deque>
 #include <format>
+#include <iostream>
+#include <mutex>
+#include <netinet/in.h>
+#include <poll.h>
+#include <string>
+#include <string_view>
+#include <sys/socket.h>
+#include <thread>
+#include <unistd.h>
 #include <variant>
 
 #include "protocol.h"
 
 using namespace socker;
 
-template<typename... Args>
+template <typename... Args>
 static void print(std::format_string<Args...> fmt, Args&&... args) {
     std::cout << std::format(fmt, std::forward<Args>(args)...) << std::endl;
 }
 
 class DisplayMessages {
 public:
-    DisplayMessages(): reader([this](std::stop_token st) { read(st); }) {}
+    DisplayMessages() : reader([this](std::stop_token st) { read(st); }) {}
 
-    void write_message(std::string&& message) {
-        emplace(std::move(message));
-    }
+    void write_message(std::string&& message) { emplace(std::move(message)); }
 
-    void write_message(const std::string& message) {
-        emplace(message);
-    }
+    void write_message(const std::string& message) { emplace(message); }
 
-    template <class... Args>
-    void emplace(Args&&... args) {
+    template <class... Args> void emplace(Args&&... args) {
         {
             std::lock_guard lock(mtx);
 
@@ -46,10 +41,11 @@ public:
         cv.notify_one();
     }
 
-    template<typename... Args>
+    template <typename... Args>
     void write(std::format_string<Args...> fmt, Args&&... args) {
         emplace(std::format(fmt, std::forward<Args>(args)...));
     }
+
 private:
     void read(std::stop_token st) {
         while (true) {
@@ -58,11 +54,11 @@ private:
             {
                 std::unique_lock lock(mtx);
 
-                const auto res = cv.wait(lock, st, [this] {
-                    return !display_messages.empty();
-                });
+                const auto res = cv.wait(
+                    lock, st, [this] { return !display_messages.empty(); });
 
-                if (!res) return;
+                if (!res)
+                    return;
 
                 message = std::move(display_messages.front());
                 display_messages.pop_front();
@@ -80,12 +76,12 @@ private:
 
 class ConnectionDetails {
 public:
-    ConnectionDetails(std::string_view name, DisplayMessages* display_messages) :
-        display_messages(display_messages)
-    {
+    ConnectionDetails(std::string_view name,
+                      DisplayMessages* display_messages) :
+        display_messages(display_messages) {
         int fd = socket(AF_INET, SOCK_DGRAM, 0);
 
-        sockaddr_in addr {
+        sockaddr_in addr{
             .sin_family = AF_INET,
             .sin_port = htons(0),
             .sin_addr = {.s_addr = INADDR_ANY},
@@ -93,27 +89,17 @@ public:
 
         bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr));
 
-        sockaddr_in dest {
+        sockaddr_in dest{
             .sin_family = AF_INET,
             .sin_port = htons(5000),
         };
 
-        inet_pton(
-            AF_INET,
-            "127.0.0.1",
-            &dest.sin_addr
-        );
+        inet_pton(AF_INET, "127.0.0.1", &dest.sin_addr);
 
         auto message = join_server(name);
 
-        sendto(
-            fd,
-            message.data(),
-            message.size(),
-            0,
-            reinterpret_cast<sockaddr*>(&dest),
-            sizeof(dest)
-        );
+        sendto(fd, message.data(), message.size(), 0,
+               reinterpret_cast<sockaddr*>(&dest), sizeof(dest));
 
         this->dest = dest;
         this->fd = fd;
@@ -125,19 +111,14 @@ public:
     ~ConnectionDetails() {
         print("Connection details closing");
         auto leave_message = static_cast<std::byte>(MessageType::LeaveServer);
-        sendto(
-            fd,
-            &leave_message,
-            sizeof(leave_message),
-            0,
-            reinterpret_cast<const sockaddr*>(&dest),
-            sizeof(dest)
-        );
+        sendto(fd, &leave_message, sizeof(leave_message), 0,
+               reinterpret_cast<const sockaddr*>(&dest), sizeof(dest));
         close(fd);
     }
 
     sockaddr_in dest;
     int fd;
+
 private:
     [[maybe_unused]] DisplayMessages* display_messages;
 };
@@ -150,15 +131,15 @@ struct NetworkInput {
     std::string data;
 };
 
-struct UserKilled{};
+struct UserKilled {};
 
 using RawInput = std::variant<UserInput, NetworkInput, UserKilled>;
 
 class TheInputGetter {
 public:
-    TheInputGetter(const ConnectionDetails& connection, DisplayMessages* display_messages) :
-        display_messages(display_messages)
-    {
+    TheInputGetter(const ConnectionDetails& connection,
+                   DisplayMessages* display_messages) :
+        display_messages(display_messages) {
         // assumed that this object will only be consumed by a single thread
         int finished_fds[2];
         pipe(finished_fds);
@@ -166,9 +147,8 @@ public:
         finished_read = finished_fds[0];
         finished_write = finished_fds[1];
 
-        listener_thread = std::jthread([this, &connection] {
-            input_loop(connection);
-        });
+        listener_thread =
+            std::jthread([this, &connection] { input_loop(connection); });
     }
     TheInputGetter(const TheInputGetter&) = delete;
     TheInputGetter(TheInputGetter&&) = delete;
@@ -178,6 +158,13 @@ public:
         print("Input getting dying now");
         char buf = 1;
         write(finished_write, &buf, sizeof(buf));
+
+        if (listener_thread.joinable()) {
+            listener_thread.join();
+        }
+
+        close(finished_read);
+        close(finished_write);
     }
     bool empty() {
         std::lock_guard lk(mtx);
@@ -185,16 +172,15 @@ public:
     }
     RawInput get_input() {
         std::unique_lock lk(mtx);
-        cv.wait(lk, [this] {
-            return !queue.empty();
-        });
+        cv.wait(lk, [this] { return !queue.empty(); });
         auto item = std::move(queue.front());
         queue.pop_front();
         return item;
     }
+
 private:
     void input_loop(const ConnectionDetails& connection) {
-        std::array<pollfd, 3> polls {
+        std::array<pollfd, 3> polls{
             pollfd{STDIN_FILENO, POLLIN, 0},
             pollfd{connection.fd, POLLIN, 0},
             pollfd{finished_read, POLLIN, 0},
@@ -207,7 +193,8 @@ private:
 
             if (result < 0) {
                 display_messages->write("No result");
-                if (errno == EINTR) continue;
+                if (errno == EINTR)
+                    continue;
                 break;
             }
 
@@ -229,7 +216,12 @@ private:
                 if (n > 0) {
                     items.emplace_back(UserInput{std::string(buffer, n)});
                 } else if (n == 0) {
-                    items.emplace_back(UserKilled{});
+                    {
+                        std::unique_lock lk(mtx);
+                        queue.emplace_back(UserKilled{});
+                    }
+                    cv.notify_one();
+                    break;
                 }
             }
 
@@ -262,13 +254,11 @@ private:
     int finished_write;
 };
 
-template<class... Ts>
-struct RawInputCaller : Ts... {
+template <class... Ts> struct RawInputCaller : Ts... {
     using Ts::operator()...;
 };
 
-template<class... Ts>
-RawInputCaller(Ts...) -> RawInputCaller<Ts...>;
+template <class... Ts> RawInputCaller(Ts...) -> RawInputCaller<Ts...>;
 
 int main(int argc, char* argv[]) {
     if (argc < 2) {
@@ -287,14 +277,14 @@ int main(int argc, char* argv[]) {
 
         std::visit(
             RawInputCaller{
-                [](UserInput& user_input){
+                [](UserInput& user_input) {
                     print("From user: {}", user_input.data);
                     std::cout << "From user: " << user_input.data;
                 },
-                [&](UserKilled){
+                [&](UserKilled) {
                     running = false;
                 },
-                [](NetworkInput& network_input){
+                [](NetworkInput& network_input) {
                     print("From server: {}\n", network_input.data);
                 }
             },
