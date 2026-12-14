@@ -13,6 +13,7 @@
 #include <thread>
 #include <unistd.h>
 #include <variant>
+#include <ranges>
 
 #include "protocol.h"
 
@@ -20,7 +21,7 @@ using namespace socker;
 
 template <typename... Args>
 static void print(std::format_string<Args...> fmt, Args&&... args) {
-    std::cout << std::format(fmt, std::forward<Args>(args)...) << std::endl;
+    std::cout << std::format(fmt, std::forward<Args>(args)...);
 }
 
 class DisplayMessages {
@@ -109,7 +110,6 @@ public:
     ConnectionDetails& operator=(const ConnectionDetails&) = delete;
     ConnectionDetails& operator=(ConnectionDetails&&) = delete;
     ~ConnectionDetails() {
-        print("Connection details closing");
         auto leave_message = static_cast<std::byte>(MessageType::LeaveServer);
         sendto(fd, &leave_message, sizeof(leave_message), 0,
                reinterpret_cast<const sockaddr*>(&dest), sizeof(dest));
@@ -147,15 +147,15 @@ public:
         finished_read = finished_fds[0];
         finished_write = finished_fds[1];
 
-        listener_thread =
-            std::jthread([this, &connection] { input_loop(connection); });
+        listener_thread = std::jthread([this, &connection] {
+            input_loop(connection);
+        });
     }
     TheInputGetter(const TheInputGetter&) = delete;
     TheInputGetter(TheInputGetter&&) = delete;
     TheInputGetter& operator=(const TheInputGetter&) = delete;
     TheInputGetter& operator=(TheInputGetter&&) = delete;
     ~TheInputGetter() {
-        print("Input getting dying now");
         char buf = 1;
         write(finished_write, &buf, sizeof(buf));
 
@@ -241,7 +241,9 @@ private:
                 }
             }
 
-            cv.notify_one();
+            if (!items.empty()) {
+                cv.notify_one();
+            }
         }
     }
 
@@ -277,9 +279,17 @@ int main(int argc, char* argv[]) {
 
         std::visit(
             RawInputCaller{
-                [](UserInput& user_input) {
-                    print("From user: {}", user_input.data);
-                    std::cout << "From user: " << user_input.data;
+                [&](UserInput& user_input) {
+                    for (auto line : std::views::split(user_input.data, '\n')) {
+                        std::string_view view(line.begin(), line.end());
+
+                        if (view == "q" || view == "Q") {
+                            running = false;
+                            break;
+                        }
+
+                        print("From user: {}", view);
+                    }
                 },
                 [&](UserKilled) {
                     running = false;
