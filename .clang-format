@@ -1,2 +1,5 @@
 BasedOnStyle: Google
 IndentWidth: 4
+AccessModifierOffset: -4
+PointerAlignment: Left
+BreakConstructorInitializers: AfterColon
