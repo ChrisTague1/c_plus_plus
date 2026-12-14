@@ -8,7 +8,6 @@
 #include <arpa/inet.h>
 #include <unistd.h>
 #include <poll.h>
-#include <atomic>
 #include <deque>
 #include <mutex>
 #include <condition_variable>
@@ -19,82 +18,9 @@
 
 using namespace socker;
 
-static std::atomic<bool> running(true);
-
-void input_listener(int wakeup) {
-    std::string input;
-
-    while (running && std::getline(std::cin, input)) {
-        if (input == "q" || input == "Q") {
-            running = false;
-
-            char buf = 1;
-            write(wakeup, &buf, 1);
-            break;
-        }
-    }
-}
-
-struct ConnectionDetails {
-    sockaddr_in dest;
-    int fd;
-
-    ~ConnectionDetails() {
-        close(fd);
-    }
-};
-
-void leave(const ConnectionDetails& connection) {
-    Message message {
-        .message_type = MessageType::LeaveServer
-    };
-    sendto(
-        connection.fd,
-        &message,
-        sizeof(message),
-        0,
-        reinterpret_cast<const sockaddr*>(&connection.dest),
-        sizeof(connection.dest)
-    );
-}
-
-ConnectionDetails login(std::string_view name) {
-    int fd = socket(AF_INET, SOCK_DGRAM, 0);
-
-    sockaddr_in addr {
-        .sin_family = AF_INET,
-        .sin_port = htons(0),
-        .sin_addr = {.s_addr = INADDR_ANY},
-    };
-
-    bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr));
-
-    sockaddr_in dest {
-        .sin_family = AF_INET,
-        .sin_port = htons(5000),
-    };
-
-    inet_pton(
-        AF_INET,
-        "127.0.0.1",
-        &dest.sin_addr
-    );
-
-    auto message = join_server(name);
-
-    sendto(
-        fd,
-        message.data(),
-        message.size(),
-        0,
-        reinterpret_cast<sockaddr*>(&dest),
-        sizeof(dest)
-    );
-
-    return ConnectionDetails {
-        .dest = dest,
-        .fd = fd
-    };
+template<typename... Args>
+static void print(std::format_string<Args...> fmt, Args&&... args) {
+    std::cout << std::format(fmt, std::forward<Args>(args)...) << std::endl;
 }
 
 class DisplayMessages {
@@ -118,6 +44,11 @@ public:
         }
 
         cv.notify_one();
+    }
+
+    template<typename... Args>
+    void write(std::format_string<Args...> fmt, Args&&... args) {
+        emplace(std::format(fmt, std::forward<Args>(args)...));
     }
 private:
     void read(std::stop_token st) {
@@ -147,6 +78,198 @@ private:
     std::jthread reader;
 };
 
+class ConnectionDetails {
+public:
+    ConnectionDetails(std::string_view name, DisplayMessages* display_messages) :
+        display_messages(display_messages)
+    {
+        int fd = socket(AF_INET, SOCK_DGRAM, 0);
+
+        sockaddr_in addr {
+            .sin_family = AF_INET,
+            .sin_port = htons(0),
+            .sin_addr = {.s_addr = INADDR_ANY},
+        };
+
+        bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr));
+
+        sockaddr_in dest {
+            .sin_family = AF_INET,
+            .sin_port = htons(5000),
+        };
+
+        inet_pton(
+            AF_INET,
+            "127.0.0.1",
+            &dest.sin_addr
+        );
+
+        auto message = join_server(name);
+
+        sendto(
+            fd,
+            message.data(),
+            message.size(),
+            0,
+            reinterpret_cast<sockaddr*>(&dest),
+            sizeof(dest)
+        );
+
+        this->dest = dest;
+        this->fd = fd;
+    }
+    ConnectionDetails(const ConnectionDetails&) = delete;
+    ConnectionDetails(ConnectionDetails&&) = delete;
+    ConnectionDetails& operator=(const ConnectionDetails&) = delete;
+    ConnectionDetails& operator=(ConnectionDetails&&) = delete;
+    ~ConnectionDetails() {
+        print("Connection details closing");
+        auto leave_message = static_cast<std::byte>(MessageType::LeaveServer);
+        sendto(
+            fd,
+            &leave_message,
+            sizeof(leave_message),
+            0,
+            reinterpret_cast<const sockaddr*>(&dest),
+            sizeof(dest)
+        );
+        close(fd);
+    }
+
+    sockaddr_in dest;
+    int fd;
+private:
+    [[maybe_unused]] DisplayMessages* display_messages;
+};
+
+struct UserInput {
+    std::string data;
+};
+
+struct NetworkInput {
+    std::string data;
+};
+
+struct UserKilled{};
+
+using RawInput = std::variant<UserInput, NetworkInput, UserKilled>;
+
+class TheInputGetter {
+public:
+    TheInputGetter(const ConnectionDetails& connection, DisplayMessages* display_messages) :
+        display_messages(display_messages)
+    {
+        // assumed that this object will only be consumed by a single thread
+        int finished_fds[2];
+        pipe(finished_fds);
+
+        finished_read = finished_fds[0];
+        finished_write = finished_fds[1];
+
+        listener_thread = std::jthread([this, &connection] {
+            input_loop(connection);
+        });
+    }
+    TheInputGetter(const TheInputGetter&) = delete;
+    TheInputGetter(TheInputGetter&&) = delete;
+    TheInputGetter& operator=(const TheInputGetter&) = delete;
+    TheInputGetter& operator=(TheInputGetter&&) = delete;
+    ~TheInputGetter() {
+        print("Input getting dying now");
+        char buf = 1;
+        write(finished_write, &buf, sizeof(buf));
+    }
+    bool empty() {
+        std::lock_guard lk(mtx);
+        return queue.empty();
+    }
+    RawInput get_input() {
+        std::unique_lock lk(mtx);
+        cv.wait(lk, [this] {
+            return !queue.empty();
+        });
+        auto item = std::move(queue.front());
+        queue.pop_front();
+        return item;
+    }
+private:
+    void input_loop(const ConnectionDetails& connection) {
+        std::array<pollfd, 3> polls {
+            pollfd{STDIN_FILENO, POLLIN, 0},
+            pollfd{connection.fd, POLLIN, 0},
+            pollfd{finished_read, POLLIN, 0},
+        };
+
+        char buffer[4096];
+
+        while (true) {
+            int result = poll(polls.data(), polls.size(), -1);
+
+            if (result < 0) {
+                display_messages->write("No result");
+                if (errno == EINTR) continue;
+                break;
+            }
+
+            if (polls[2].revents & POLLIN) {
+                display_messages->write("Killed me");
+                break;
+            }
+
+            if (!(polls[0].revents & POLLIN) && !(polls[1].revents & POLLIN)) {
+                continue;
+            }
+
+            std::vector<RawInput> items;
+            items.reserve(2);
+
+            if (polls[0].revents & POLLIN) {
+                ssize_t n = read(STDIN_FILENO, buffer, sizeof(buffer));
+
+                if (n > 0) {
+                    items.emplace_back(UserInput{std::string(buffer, n)});
+                } else if (n == 0) {
+                    items.emplace_back(UserKilled{});
+                }
+            }
+
+            if (polls[1].revents & POLLIN) {
+                ssize_t n = recv(connection.fd, buffer, sizeof(buffer), 0);
+
+                if (n > 0) {
+                    items.emplace_back(NetworkInput{std::string(buffer, n)});
+                }
+            }
+
+            {
+                std::unique_lock lk(mtx);
+
+                for (size_t i = 0; i < items.size(); ++i) {
+                    queue.emplace_back(std::move(items[i]));
+                }
+            }
+
+            cv.notify_one();
+        }
+    }
+
+    std::deque<RawInput> queue;
+    std::condition_variable cv;
+    std::mutex mtx;
+    std::jthread listener_thread;
+    DisplayMessages* display_messages;
+    int finished_read;
+    int finished_write;
+};
+
+template<class... Ts>
+struct RawInputCaller : Ts... {
+    using Ts::operator()...;
+};
+
+template<class... Ts>
+RawInputCaller(Ts...) -> RawInputCaller<Ts...>;
+
 int main(int argc, char* argv[]) {
     if (argc < 2) {
         std::cerr << "You gotta give me a name man :(\n";
@@ -154,43 +277,29 @@ int main(int argc, char* argv[]) {
     }
 
     DisplayMessages display_messages;
+    const ConnectionDetails connection(argv[1], &display_messages);
+    TheInputGetter input_getter(connection, &display_messages);
 
-    const ConnectionDetails connection = login(std::string_view(argv[1]));
-
-    int wakeup_fds[2];
-    pipe(wakeup_fds);
-
-    int wakeup_read = wakeup_fds[0];
-    int wakeup_write = wakeup_fds[1];
-
-    std::jthread listener(input_listener, wakeup_write);
-
-    std::vector<pollfd> fds(2);
-    fds[0].fd = connection.fd;
-    fds[0].events = POLLIN;
-    fds[1].fd = wakeup_read;
-    fds[1].events = POLLIN;
+    bool running = true;
 
     while (running) {
-        int ret = poll(fds.data(), fds.size(), -1);
+        auto input = input_getter.get_input();
 
-        if (ret < 0) {
-            break;
-        }
-
-        if (fds[1].revents & POLLIN) {
-            leave(connection);
-            break;
-        }
-
-        if (fds[0].revents & POLLIN) {
-            char buffer[256];
-            ssize_t n = recv(connection.fd, &buffer, sizeof(buffer), 0);
-
-            if (n <= 0) continue;
-
-            display_messages.write_message(std::format("{} bytes from server: {}", n, std::string_view(buffer, n)));
-        }
+        std::visit(
+            RawInputCaller{
+                [](UserInput& user_input){
+                    print("From user: {}", user_input.data);
+                    std::cout << "From user: " << user_input.data;
+                },
+                [&](UserKilled){
+                    running = false;
+                },
+                [](NetworkInput& network_input){
+                    print("From server: {}\n", network_input.data);
+                }
+            },
+            input
+        );
     }
 
     return 0;
