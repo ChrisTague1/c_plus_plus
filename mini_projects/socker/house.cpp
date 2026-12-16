@@ -114,15 +114,15 @@ int main(void) {
                         sizeof(sender)
                     );
 
-                    std::string intro = std::format("{} joined the server", name);
+                    auto notification = joined_server_notification(name);
 
                     for (const auto& [addr, _] : player_map) {
                         if (SockAddrMapper{}(sender, addr)) continue;
 
                         sendto(
                             fd,
-                            intro.data(),
-                            intro.size(),
+                            notification.data(),
+                            notification.size(),
                             0,
                             reinterpret_cast<const sockaddr*>(&addr),
                             sizeof(addr)

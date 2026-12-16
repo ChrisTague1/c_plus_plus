@@ -1,19 +1,20 @@
-#include <algorithm>
 #include <arpa/inet.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include <algorithm>
 #include <condition_variable>
 #include <deque>
 #include <format>
 #include <iostream>
 #include <mutex>
-#include <netinet/in.h>
-#include <poll.h>
+#include <ranges>
 #include <string>
 #include <string_view>
-#include <sys/socket.h>
 #include <thread>
-#include <unistd.h>
 #include <variant>
-#include <ranges>
 
 #include "protocol.h"
 
@@ -32,7 +33,8 @@ public:
 
     void write_message(const std::string& message) { emplace(message); }
 
-    template <class... Args> void emplace(Args&&... args) {
+    template <class... Args>
+    void emplace(Args&&... args) {
         {
             std::lock_guard lock(mtx);
 
@@ -58,8 +60,7 @@ private:
                 const auto res = cv.wait(
                     lock, st, [this] { return !display_messages.empty(); });
 
-                if (!res)
-                    return;
+                if (!res) return;
 
                 message = std::move(display_messages.front());
                 display_messages.pop_front();
@@ -77,9 +78,7 @@ private:
 
 class ConnectionDetails {
 public:
-    ConnectionDetails(std::string_view name,
-                      DisplayMessages* display_messages) :
-        display_messages(display_messages) {
+    ConnectionDetails(std::string_view name) {
         int fd = socket(AF_INET, SOCK_DGRAM, 0);
 
         sockaddr_in addr{
@@ -118,9 +117,6 @@ public:
 
     sockaddr_in dest;
     int fd;
-
-private:
-    [[maybe_unused]] DisplayMessages* display_messages;
 };
 
 struct UserInput {
@@ -128,7 +124,7 @@ struct UserInput {
 };
 
 struct NetworkInput {
-    std::string data;
+    std::vector<std::byte> data;
 };
 
 struct UserKilled {};
@@ -137,9 +133,7 @@ using RawInput = std::variant<UserInput, NetworkInput, UserKilled>;
 
 class TheInputGetter {
 public:
-    TheInputGetter(const ConnectionDetails& connection,
-                   DisplayMessages* display_messages) :
-        display_messages(display_messages) {
+    TheInputGetter(const ConnectionDetails& connection) {
         // assumed that this object will only be consumed by a single thread
         int finished_fds[2];
         pipe(finished_fds);
@@ -147,9 +141,8 @@ public:
         finished_read = finished_fds[0];
         finished_write = finished_fds[1];
 
-        listener_thread = std::jthread([this, &connection] {
-            input_loop(connection);
-        });
+        listener_thread =
+            std::jthread([this, &connection] { input_loop(connection); });
     }
     TheInputGetter(const TheInputGetter&) = delete;
     TheInputGetter(TheInputGetter&&) = delete;
@@ -192,14 +185,11 @@ private:
             int result = poll(polls.data(), polls.size(), -1);
 
             if (result < 0) {
-                display_messages->write("No result");
-                if (errno == EINTR)
-                    continue;
+                if (errno == EINTR) continue;
                 break;
             }
 
             if (polls[2].revents & POLLIN) {
-                display_messages->write("Killed me");
                 break;
             }
 
@@ -229,7 +219,10 @@ private:
                 ssize_t n = recv(connection.fd, buffer, sizeof(buffer), 0);
 
                 if (n > 0) {
-                    items.emplace_back(NetworkInput{std::string(buffer, n)});
+                    std::vector<std::byte> data;
+                    data.resize(n);
+                    std::memcpy(data.data(), buffer, n);
+                    items.emplace_back(NetworkInput{std::move(data)});
                 }
             }
 
@@ -251,16 +244,96 @@ private:
     std::condition_variable cv;
     std::mutex mtx;
     std::jthread listener_thread;
-    DisplayMessages* display_messages;
     int finished_read;
     int finished_write;
 };
 
-template <class... Ts> struct RawInputCaller : Ts... {
+template <class... Ts>
+struct Overloaded : Ts... {
     using Ts::operator()...;
 };
 
-template <class... Ts> RawInputCaller(Ts...) -> RawInputCaller<Ts...>;
+template <class... Ts>
+Overloaded(Ts...) -> Overloaded<Ts...>;
+
+struct HomePage {
+    bool view_joins = true;
+    bool printed_joins = false;
+};
+
+using GameState = std::variant<HomePage>;
+
+inline constexpr std::string_view home_message = R"(-------------------------------------------
+J = View player joined server notifications
+-------------------------------------------)";
+
+class TheInputParser {
+public:
+    TheInputParser(const ConnectionDetails& connection, DisplayMessages* display_messages) :
+        input_getter(connection),
+        display_messages(display_messages),
+        game_state(HomePage{})
+    {
+        display_messages->write(home_message);
+
+        while (running) {
+            auto input = input_getter.get_input();
+
+            std::visit(Overloaded{
+                [this](UserInput& user_input) {
+                    parse_user_event(user_input);
+                },
+                [this](NetworkInput& network_input) {
+                    parse_network_event(network_input);
+                },
+                [this](UserKilled&) {
+                    running = false;
+                }
+            }, input);
+        }
+    }
+private:
+    void parse_user_event(UserInput& user_input) {
+        for (auto line : std::views::split(user_input.data, '\n')) {
+            std::string_view view(line.begin(), line.end());
+
+            if (view == "q" || view == "Q") {
+                running = false;
+                break;
+            } else if ((view == "j" || view == "J") && std::holds_alternative<HomePage>(game_state)) {
+                auto& state = std::get<HomePage>(game_state);
+
+                if (state.view_joins && state.printed_joins) {
+                    display_messages->write(home_message);
+                }
+
+                state.view_joins = !state.view_joins;
+                state.printed_joins = false;
+            }
+        }
+    }
+    void parse_network_event(NetworkInput& network_input) {
+        auto client_message = read_client_message(network_input.data);
+
+        std::visit(Overloaded{
+            [this](JoinedServerNotification& joined_server_notification) {
+                if (std::holds_alternative<HomePage>(game_state)) {
+                    auto& state = std::get<HomePage>(game_state);
+
+                    if (state.view_joins) {
+                        display_messages->write("{} joined the server", joined_server_notification.name);
+                        state.printed_joins = true;
+                    }
+                }
+            },
+            [](std::monostate _) {/* Invalid message */}
+        }, client_message);
+    }
+    TheInputGetter input_getter;
+    DisplayMessages* display_messages;
+    GameState game_state;
+    bool running = true;
+};
 
 int main(int argc, char* argv[]) {
     if (argc < 2) {
@@ -269,38 +342,9 @@ int main(int argc, char* argv[]) {
     }
 
     DisplayMessages display_messages;
-    const ConnectionDetails connection(argv[1], &display_messages);
-    TheInputGetter input_getter(connection, &display_messages);
+    const ConnectionDetails connection(argv[1]);
 
-    bool running = true;
-
-    while (running) {
-        auto input = input_getter.get_input();
-
-        std::visit(
-            RawInputCaller{
-                [&](UserInput& user_input) {
-                    for (auto line : std::views::split(user_input.data, '\n')) {
-                        std::string_view view(line.begin(), line.end());
-
-                        if (view == "q" || view == "Q") {
-                            running = false;
-                            break;
-                        }
-
-                        print("From user: {}", view);
-                    }
-                },
-                [&](UserKilled) {
-                    running = false;
-                },
-                [](NetworkInput& network_input) {
-                    print("From server: {}\n", network_input.data);
-                }
-            },
-            input
-        );
-    }
+    TheInputParser parser(connection, &display_messages);
 
     return 0;
 }
